@@ -445,6 +445,14 @@ backup_one_account() {
   if [ "${SKIP_SYNC:-0}" = "1" ] && [ -f "${tmp_zip}" ]; then
     log "[${acct_name}] SKIP_SYNC=1 set and ${tmp_zip} already exists -- reusing it, skipping IMAP sync and zip creation."
   else
+    #    Start from an empty Maildir. The post-upload wipe below never runs
+    #    after a failed run, so leftovers (and mbsync's sync state) could
+    #    otherwise survive. A folder deleted on the server would then still
+    #    exist locally, mbsync would fail with "far side box ... cannot be
+    #    opened", and every later run would fail the same way, forever.
+    rm -rf "${maildir}"
+    mkdir -p "${maildir}"
+
     #    -V prints progress per mailbox/message so long syncs aren't silent.
     if ! mbsync -V -c "${MBSYNC_CONF}" "${acct_name}"; then
       log "[${acct_name}] ERROR: IMAP sync failed."
