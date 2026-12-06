@@ -182,9 +182,12 @@ aws iam add-role-to-instance-profile --instance-profile-name mailbox-backup-prof
 - Region: `eu-central-1`, or pick one closer to your mail provider's servers
   / matching your own data-residency preference — this mostly affects sync
   latency, not cost
-- EBS volume: 30GB gp3, sized for OS (~4GB) + a full IMAP resync (~6GB) +
-  the temporary zip and its encrypted copy existing simultaneously during
-  the encrypt step (~6GB each) ≈ 22GB peak, plus headroom, for a ~6GB inbox.
+- EBS volume: 30GB gp3, sized for OS (~4GB) + a full IMAP resync (~6GB)
+  with the temporary zip being built next to it (~6GB), then the zip and its
+  encrypted copy existing simultaneously during the encrypt step (~6GB each;
+  the Maildir is deleted once the zip is verified) ≈ 16GB peak, plus
+  headroom, for a ~6GB inbox. Note that mail compresses poorly, so the zip
+  is close to the size of the Maildir.
   **With multiple inboxes, this does NOT scale per account** — accounts are
   processed one at a time, and each account's temp files and Maildir are
   cleaned up before the next one starts (see backup.sh below), so peak disk
@@ -421,6 +424,13 @@ backup_one_account() {
     return 1
   fi
   log "[${acct_name}] Zip integrity check passed."
+
+  # The Maildir is no longer needed once the zip is verified. Dropping it now
+  # frees about one mailbox worth of disk for the encryption step (peak usage
+  # is 2x the mailbox size, not 3x) and ends the time plaintext mail sits on
+  # disk as individual files.
+  rm -rf "${maildir}"
+  mkdir -p "${maildir}"
 
   # 4. Encrypt with your PGP public key. Only your offline private key can
   #    ever decrypt this -- the instance never has that capability.
