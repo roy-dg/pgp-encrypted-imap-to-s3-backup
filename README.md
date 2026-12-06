@@ -1,7 +1,7 @@
 # IMAP Mail → S3 weekly backup (using PGP Encryption)
 
 Architecture: EventBridge Scheduler starts a stopped EC2 instance once a week →
-the instance syncs mail over IMAP for one or more inboxes → zips, GPG-encrypts,
+the instance patches itself (`apt upgrade`) → syncs mail over IMAP for one or more inboxes → zips, GPG-encrypts,
 and streams each one to S3 → the instance shuts itself down. Cost is roughly
 **$3/month for one ~6GB inbox, plus about $0.55/month per additional inbox**
 — most of the cost is fixed regardless of account count; see the cost recap
@@ -223,15 +223,16 @@ aws --version
 sudo useradd -m mailbackup
 ```
 
-Three files make up the setup, so a bug in one part can't silence the
+Four files make up the setup, so a bug in one part can't silence the
 rest: a config file with your non-secret settings, `backup.sh` with the
-backup logic, and a small wrapper that adds a hard timeout, the notification
-email and the shutdown/hold logic.
+backup logic, a small wrapper that adds a hard timeout, the notification
+email and the shutdown/hold logic, and an update script that patches the OS
+before each run.
 
 Create the config file — fill in `IMAP_HOST`, `BUCKET`, `GPG_RECIPIENT`,
 `REGION`, `EMAIL_FROM`, `EMAIL_TO`, and the `ACCOUNTS` list before pasting.
 The `ACCOUNTS` format and how to add more inboxes is explained right after
-these three files, and again in the comments inside the file. It holds no
+these files, and again in the comments inside the file. It holds no
 secrets (those stay in SSM), so both scripts can share it:
 
 ```bash
@@ -494,6 +495,7 @@ sudo tee /usr/local/bin/mailbackup-run > /dev/null << 'EOF'
 # working even when backup.sh is broken, so a bug in the backup logic can
 # still produce a failure email, can't leave the instance running forever,
 # and can't lock you out of a debugging hold. It:
+#   - includes the OS update result (mailbackup-update) in the log and email
 #   - runs backup.sh under a hard timeout
 #   - emails the result (SUCCESS / FAILED / TIMED OUT) with the run log
 #   - waits while the SSM hold is set, then wipes plaintext and shuts down
@@ -588,10 +590,14 @@ send_email() {
 : "${RUN_TIMEOUT_SECONDS:=10800}"
 log "Starting backup run (hard timeout ${RUN_TIMEOUT_SECONDS}s)."
 
-# Truncates the log, so each run's log stays scoped to that run. timeout
+# The OS update ran as root just before this (ExecStartPre); start the log
+# with its output, if any. Truncates the log, so each run's log stays scoped
+# to that run, which is also why backup.sh's output is appended below. timeout
 # signals the whole process group, so mbsync/zip/gpg don't outlive backup.sh;
 # --kill-after follows up with SIGKILL if SIGTERM is ignored.
-timeout --kill-after=60 "${RUN_TIMEOUT_SECONDS}" "${BACKUP_SCRIPT}" 2>&1 | tee "${LOGFILE}"
+cat /run/mailbackup-update.log > "${LOGFILE}" 2>/dev/null || : > "${LOGFILE}"
+update_status="$(cat /run/mailbackup-update.status 2>/dev/null || echo "not run")"
+timeout --kill-after=60 "${RUN_TIMEOUT_SECONDS}" "${BACKUP_SCRIPT}" 2>&1 | tee -a "${LOGFILE}"
 rc=${PIPESTATUS[0]}
 
 summary="$(grep -h 'Backup run complete' "${LOGFILE}" 2>/dev/null | tail -1 | cut -d' ' -f2-)"
@@ -609,7 +615,8 @@ case "${rc}" in
     detail="${summary:-No completion summary in the log, so backup.sh stopped early (exit code ${rc}).}"
     ;;
 esac
-log "Run finished: ${status} (exit code ${rc})."
+detail="${detail} OS update: ${update_status}."
+log "Run finished: ${status} (exit code ${rc}). OS update: ${update_status}."
 send_email "${status}" "${detail}"
 
 if [ "${SKIP_SHUTDOWN:-0}" = "1" ]; then
@@ -635,6 +642,55 @@ sudo chown root:root /usr/local/bin/mailbackup-run
 sudo chmod 755 /usr/local/bin/mailbackup-run
 ```
 
+Create the OS update script. It runs as root just before each backup, so the
+instance patches itself without any manual `apt upgrade`. It never blocks the
+backup: a failed or slow update only adds a warning to the log and email:
+
+```bash
+sudo tee /usr/local/bin/mailbackup-update > /dev/null << 'EOF'
+#!/usr/bin/env bash
+#
+# Best-effort OS update, run as root by mailbox-backup.service (ExecStartPre)
+# before mailbackup-run, so the instance stays patched without manual work.
+# It always exits 0: a failed or hung update must never stop the backup. The
+# outcome is left in /run for mailbackup-run to put in the email and log.
+# Kernel updates take effect on the next boot, which is the next weekly run,
+# since the instance stops after every backup.
+
+set -uo pipefail
+
+LOG="/run/mailbackup-update.log"
+STATUS="/run/mailbackup-update.status"
+UPDATE_TIMEOUT_SECONDS=1800
+
+export DEBIAN_FRONTEND=noninteractive
+# Don't let needrestart prompt or restart things interactively.
+export NEEDRESTART_MODE=a
+
+echo "skipped" > "${STATUS}"
+chmod 644 "${STATUS}"
+echo "$(date -Is) Starting OS update (apt-get update + upgrade)." > "${LOG}"
+chmod 644 "${LOG}"
+
+# Lock::Timeout waits for a lock held by cloud-init or unattended-upgrades,
+# which are often still running right after boot. --force-confold keeps your
+# existing config files instead of asking.
+if timeout --kill-after=60 "${UPDATE_TIMEOUT_SECONDS}" bash -c \
+  'apt-get -o DPkg::Lock::Timeout=600 update && apt-get -o DPkg::Lock::Timeout=600 -y -o Dpkg::Options::=--force-confold upgrade' >> "${LOG}" 2>&1; then
+  echo "ok" > "${STATUS}"
+  echo "$(date -Is) OS update finished." >> "${LOG}"
+else
+  echo "FAILED (exit code $?)" > "${STATUS}"
+  echo "$(date -Is) WARNING: OS update failed or timed out; continuing with the backup." >> "${LOG}"
+fi
+
+cat "${LOG}"
+exit 0
+EOF
+sudo chown root:root /usr/local/bin/mailbackup-update
+sudo chmod 755 /usr/local/bin/mailbackup-update
+```
+
 ### Keeping the instance up
 
 The instance shuts down the moment a run finishes or fails, which can be
@@ -652,6 +708,23 @@ logs "Shutdown on hold ..." every minute. Extend the hold by setting a later
 timestamp, or release it immediately (the instance shuts down within a
 minute) with `--value 0`. Once the timestamp passes the instance shuts down
 on its own, so a forgotten hold can't leave it running.
+
+If the instance shuts down before you can log in even once (for example a
+run that fails within seconds), set the hold *before* booting. If the wrapper
+itself is broken so the hold can't help, put a boot hook in the instance's
+user data while it is stopped. It sets `SKIP_SHUTDOWN=1` for the service on
+every boot:
+
+```bash
+#cloud-boothook
+#!/bin/sh
+mkdir -p /etc/systemd/system/mailbox-backup.service.d
+printf "[Service]\nEnvironment=SKIP_SHUTDOWN=1\n" > /etc/systemd/system/mailbox-backup.service.d/hold.conf
+systemctl daemon-reload
+```
+
+Remove that user data again (and delete `hold.conf`) when you're done, or
+the weekly run will never shut the instance down.
 
 ### Adding another inbox
 
@@ -698,6 +771,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=mailbackup
+# The leading "+" runs this one step as root even though User= is set.
+ExecStartPre=+/usr/local/bin/mailbackup-update
 ExecStart=/usr/local/bin/mailbackup-run
 
 [Install]
@@ -730,7 +805,14 @@ off the instance while you're still debugging it:
 sudo -u mailbackup env SKIP_SHUTDOWN=1 /usr/local/bin/mailbackup-run
 ```
 
-Repeat that (fixing whatever it complains about) until it completes with
+That runs the backup, email and (skipped) shutdown, but not the OS update,
+which only runs as part of the service. To try the update on its own:
+
+```bash
+sudo /usr/local/bin/mailbackup-update
+```
+
+Repeat the backup test (fixing whatever it complains about) until it completes with
 "Backup run complete" and a SUCCESS email arrives. Only once it succeeds cleanly, enable the systemd
 service — this is what makes future boots (including the real weekly
 schedule) run it automatically:
