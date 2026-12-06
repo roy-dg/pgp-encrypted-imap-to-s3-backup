@@ -223,28 +223,24 @@ aws --version
 sudo useradd -m mailbackup
 ```
 
-Create the backup script — fill in `IMAP_HOST`, `BUCKET`, `GPG_RECIPIENT`,
-`REGION`, `EMAIL_FROM`, `EMAIL_TO`, and the `ACCOUNTS` list in the
-configuration block before pasting. The `ACCOUNTS` format and how to add
-more inboxes is explained right after this block, and again in the
-comments inside the script itself:
+Three files make up the setup, so a bug in one part can't silence the
+rest: a config file with your non-secret settings, `backup.sh` with the
+backup logic, and a small wrapper that adds a hard timeout, the notification
+email and the shutdown/hold logic.
+
+Create the config file — fill in `IMAP_HOST`, `BUCKET`, `GPG_RECIPIENT`,
+`REGION`, `EMAIL_FROM`, `EMAIL_TO`, and the `ACCOUNTS` list before pasting.
+The `ACCOUNTS` format and how to add more inboxes is explained right after
+these three files, and again in the comments inside the file. It holds no
+secrets (those stay in SSM), so both scripts can share it:
 
 ```bash
-sudo tee /home/mailbackup/backup.sh > /dev/null << 'EOF'
-#!/usr/bin/env bash
-#
-# Weekly IMAP -> S3 encrypted backup. Supports one or more inboxes on the
-# same IMAP provider -- see the ACCOUNTS list below.
-# Runs once per boot via the mailbox-backup.service systemd unit.
-# On success OR failure, the instance shuts itself down (EC2's default
-# instance-initiated-shutdown behavior is "stop", not "terminate", so the
-# EBS volume is preserved between runs -- though each account's Maildir
-# gets wiped clean after its own successful upload; see backup_one_account
-# below).
-
-set -euo pipefail
-
-# ---- Configuration: replace these placeholders -----------------------------
+sudo mkdir -p /etc/mailbackup
+sudo tee /etc/mailbackup/config.env > /dev/null << 'EOF'
+# Non-secret settings for backup.sh and mailbackup-run. Sourced by bash, so
+# keep it to plain VAR=value lines (and the ACCOUNTS array). Secrets (IMAP
+# app passwords, the Resend API key) are NOT stored here -- they stay in SSM
+# Parameter Store as SecureStrings.
 REGION="eu-central-1"
 BUCKET="your-backup-bucket-name"          # no s3:// prefix, just the name
 GPG_RECIPIENT="you@example.com"           # the email on your PGP keypair
@@ -254,10 +250,15 @@ IMAP_PORT=993
 EMAIL_FROM="backups@yourdomain.com"       # must be on a domain verified in Resend
 EMAIL_TO="you@example.com"
 RESEND_PARAM_NAME="/mailbackup/resend-api-key"
+
+# Hard limit for one whole run, in seconds (default 3 hours). On timeout the
+# backup is killed, a TIMED OUT email is sent and the instance shuts down.
+RUN_TIMEOUT_SECONDS=10800
+
 # Optional debug hold: while this SSM parameter holds a Unix timestamp in the
 # future, the instance stays up after the run instead of shutting down, and
 # shuts down by itself once the time passes. Set it from your own computer
-# (see "Keeping the instance up" below); absent or 0 means no hold.
+# (see "Keeping the instance up" in the README); absent or 0 means no hold.
 HOLD_PARAM_NAME="/mailbackup/hold-until"
 
 # One entry per inbox to back up, all on the IMAP_HOST above:
@@ -267,131 +268,52 @@ HOLD_PARAM_NAME="/mailbackup/hold-until"
 # Each account needs its own app password stored in SSM first, e.g.:
 #   aws ssm put-parameter --name /mailbackup/personal-app-password \
 #     --value "the-app-password" --type SecureString --region eu-central-1
-# To add or remove an inbox, just edit this list -- nothing else in this
-# script, and no IAM change, is needed (the instance role already grants
-# read access to the whole /mailbackup/* parameter path).
+# To add or remove an inbox, just edit this list -- nothing else, and no IAM
+# change, is needed (the instance role already grants read access to the
+# whole /mailbackup/* parameter path).
 ACCOUNTS=(
   "personal:you@yourdomain.com:/mailbackup/personal-app-password"
 )
-# -----------------------------------------------------------------------------
+EOF
+sudo chown root:mailbackup /etc/mailbackup/config.env
+sudo chmod 640 /etc/mailbackup/config.env
+```
+
+Create the backup script:
+
+```bash
+sudo tee /home/mailbackup/backup.sh > /dev/null << 'EOF'
+#!/usr/bin/env bash
+#
+# IMAP -> S3 encrypted backup. Supports one or more inboxes on the same IMAP
+# provider -- see ACCOUNTS in /etc/mailbackup/config.env.
+# Normally started by /usr/local/bin/mailbackup-run (via the
+# mailbox-backup.service systemd unit), which adds the hard timeout, the
+# notification email and the shutdown/hold logic. Running this script
+# directly just does the backup: no timeout, no email, no shutdown.
+# Exits 0 only if every account was backed up. Each account's Maildir is
+# wiped before its sync and again after its upload; see backup_one_account.
+
+set -euo pipefail
+
+CONFIG="/etc/mailbackup/config.env"
+if [ ! -r "${CONFIG}" ]; then
+  echo "ERROR: cannot read ${CONFIG}" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+source "${CONFIG}"
 
 DATE="$(date +%F)"
-LOGFILE="/tmp/mailbox-backup-${DATE}.log"
 MBSYNC_CONF="/tmp/mailbackup-generated.mbsyncrc"
-
-# Capture everything printed from here on -- this script's own log lines
-# plus mbsync/zip/gpg/aws output for every account -- so the full run can
-# be emailed as one attachment. Truncates rather than appends, so each
-# run's log stays scoped to that run instead of growing across repeated
-# same-day retries.
-exec > >(tee "${LOGFILE}") 2>&1
 
 log() {
   logger -t mailbox-backup "$1"
   echo "$(date -Is) $1"
 }
 
-# Fetched once at startup. Guarded with `|| echo ""` so a broken email
-# config can never fail the actual backup -- notifications are best-effort.
-RESEND_API_KEY="$(aws ssm get-parameter --name "${RESEND_PARAM_NAME}" --with-decryption --query Parameter.Value --output text --region "${REGION}" 2>/dev/null || echo "")"
-
 SUCCEEDED_ACCOUNTS=()
 FAILED_ACCOUNTS=()
-
-send_email() {
-  local status="$1"   # SUCCESS or FAILED
-  local subject="Mail backup ${status} - ${DATE}"
-  local body_text="Weekly mail backup finished with status: ${status}. Succeeded: ${SUCCEEDED_ACCOUNTS[*]:-none}. Failed: ${FAILED_ACCOUNTS[*]:-none}. Full run log is attached."
-  local log_b64
-  local response
-  local http_code
-  local http_body
-  local payload_file="/tmp/mailbox-backup-${DATE}-email-payload.json"
-
-  if [ -z "${RESEND_API_KEY}" ]; then
-    log "WARNING: no Resend API key available, skipping notification email."
-    return 0
-  fi
-
-  log_b64="$(base64 -w0 "${LOGFILE}" 2>/dev/null || echo "")"
-
-  # Write the JSON payload to a file rather than passing it as a curl
-  # argument -- printf is a bash builtin, so it isn't subject to the OS's
-  # argument-length limit the way an external command like curl is. A large
-  # base64'd log embedded directly in a -d "..." argument can otherwise hit
-  # "Argument list too long" (E2BIG).
-  printf '{"from":"%s","to":["%s"],"subject":"%s","text":"%s","attachments":[{"filename":"backup-log-%s.txt","content":"%s"}]}' \
-    "${EMAIL_FROM}" "${EMAIL_TO}" "${subject}" "${body_text}" "${DATE}" "${log_b64}" > "${payload_file}"
-
-  # -w appends the HTTP status code on its own trailing line so we can tell
-  # a genuinely accepted request (200) apart from one Resend rejected (401
-  # bad key, 422 unverified domain, etc.) -- plain curl exit code alone
-  # can't tell these apart, since the HTTP request itself still "succeeds"
-  # even when the API rejects it.
-  response="$(curl -s -w '\n%{http_code}' -X POST 'https://api.resend.com/emails' \
-    -H "Authorization: Bearer ${RESEND_API_KEY}" \
-    -H 'Content-Type: application/json' \
-    --data "@${payload_file}" 2>&1)" || true
-
-  rm -f "${payload_file}"
-
-  http_code="${response##*$'\n'}"
-  http_body="${response%$'\n'*}"
-
-  if [ "${http_code}" = "200" ]; then
-    log "Notification email sent (${status})."
-  else
-    log "WARNING: notification email failed (HTTP ${http_code}): ${http_body}"
-  fi
-}
-
-# Blocks while the SSM hold timestamp is in the future, re-reading it every
-# minute so it can be extended or cleared remotely. A missing parameter, a
-# failed lookup or a non-numeric value all mean "no hold", so a broken hold
-# can never keep the instance running.
-wait_for_hold() {
-  local hold_until now
-  while :; do
-    hold_until="$(aws ssm get-parameter --name "${HOLD_PARAM_NAME}" --query Parameter.Value --output text --region "${REGION}" 2>/dev/null || echo 0)"
-    case "${hold_until}" in ''|*[!0-9]*) hold_until=0 ;; esac
-    now="$(date +%s)"
-    [ "${hold_until}" -gt "${now}" ] || return 0
-    log "Shutdown on hold for $(( (hold_until - now) / 60 )) more minute(s) via ${HOLD_PARAM_NAME} -- log in now."
-    sleep 60
-  done
-}
-
-cleanup_and_shutdown() {
-  if [ "${SKIP_SHUTDOWN:-0}" = "1" ]; then
-    log "SKIP_SHUTDOWN=1 set -- leaving the instance and its temp files as-is for debugging."
-    return 0
-  fi
-  wait_for_hold
-  # Temp zip/gpg files are only cleaned up here (not immediately after each
-  # account's upload) so that SKIP_SYNC can still reuse them across debug
-  # retries. Each account's plaintext Maildir, though, is always wiped
-  # immediately after its own successful upload inside backup_one_account,
-  # regardless of debug mode -- that's the core security property and
-  # shouldn't depend on a debug flag.
-  local account acct_name
-  for account in "${ACCOUNTS[@]}"; do
-    IFS=':' read -r acct_name _ _ <<< "${account}"
-    rm -f "/tmp/mailbox-backup-${acct_name}-${DATE}.zip" "/tmp/mailbox-backup-${acct_name}-${DATE}.zip.gpg" 2>/dev/null || true
-  done
-  rm -f "${LOGFILE}" "${MBSYNC_CONF}" "/tmp/mailbox-backup-${DATE}-email-payload.json" 2>/dev/null || true
-  log "Shutting down instance."
-  sudo shutdown -h now
-}
-
-# Safety net for genuinely unexpected failures outside the per-account loop
-# below (e.g. something going wrong while generating the mbsync config).
-# Per-account failures are caught explicitly inside backup_one_account
-# instead, so one bad inbox never aborts the whole run -- see the comment
-# on backup_one_account for why that requires checking each command
-# explicitly rather than leaving it bare.
-trap 'log "ERROR: backup run failed unexpectedly."; send_email FAILED; cleanup_and_shutdown' ERR
-
-log "Starting weekly mail backup for ${#ACCOUNTS[@]} account(s)."
 
 # Generates one shared mbsync config with one Channel per account, so
 # adding an inbox is just an ACCOUNTS edit above plus one new SSM
@@ -445,8 +367,8 @@ log "Generated mbsync config for: $(for a in "${ACCOUNTS[@]}"; do printf '%s ' "
 # abort the ENTIRE script, killing the whole multi-account run over one bad
 # inbox, whereas a command used as an if-condition is specifically exempt
 # from that. Returns 1 on failure so the caller's loop can log it, move on
-# to the next account, and still report an accurate overall status by email
-# at the end.
+# to the next account, and still report an accurate overall status through
+# the exit code at the end.
 backup_one_account() {
   local acct_name="$1"
   local maildir="/home/${BACKUP_USER}/mail/${acct_name}"
@@ -552,16 +474,165 @@ for account in "${ACCOUNTS[@]}"; do
   fi
 done
 
-if [ ${#FAILED_ACCOUNTS[@]} -eq 0 ]; then
-  OVERALL_STATUS="SUCCESS"
-else
-  OVERALL_STATUS="FAILED"
+log "Backup run complete. Succeeded: ${SUCCEEDED_ACCOUNTS[*]:-none}. Failed: ${FAILED_ACCOUNTS[*]:-none}."
+
+# The exit code is what tells mailbackup-run whether to send a SUCCESS or a
+# FAILED email; the wrapper also owns the timeout and the shutdown.
+[ ${#FAILED_ACCOUNTS[@]} -eq 0 ]
+EOF
+```
+
+Create the wrapper. It is owned by root, so the `mailbackup` user can't
+modify it:
+
+```bash
+sudo tee /usr/local/bin/mailbackup-run > /dev/null << 'EOF'
+#!/usr/bin/env bash
+#
+# Boot-time wrapper around backup.sh, started by mailbox-backup.service.
+# Kept separate from backup.sh on purpose: this is the part that must keep
+# working even when backup.sh is broken, so a bug in the backup logic can
+# still produce a failure email, can't leave the instance running forever,
+# and can't lock you out of a debugging hold. It:
+#   - runs backup.sh under a hard timeout
+#   - emails the result (SUCCESS / FAILED / TIMED OUT) with the run log
+#   - waits while the SSM hold is set, then wipes plaintext and shuts down
+# Owned by root, so the mailbackup user can't modify it.
+
+set -uo pipefail
+
+CONFIG="/etc/mailbackup/config.env"
+BACKUP_SCRIPT="/home/mailbackup/backup.sh"
+DATE="$(date +%F)"
+LOGFILE="/tmp/mailbox-backup-${DATE}.log"
+MBSYNC_CONF="/tmp/mailbackup-generated.mbsyncrc"
+
+log() {
+  logger -t mailbox-backup "$1"
+  echo "$(date -Is) $1"
+}
+
+# Without the config there is no region, mail settings or hold parameter, so
+# nothing below can work. Stay up for 2 hours so you can log in and fix it,
+# then shut down, rather than powering off instantly or running forever.
+# shellcheck disable=SC1090
+if ! source "${CONFIG}" 2>/dev/null; then
+  log "ERROR: cannot load ${CONFIG}. Staying up for 2 hours so you can log in, then shutting down."
+  sleep 7200
+  sudo shutdown -h now
+  exit 1
 fi
 
-log "Backup run complete. Succeeded: ${SUCCEEDED_ACCOUNTS[*]:-none}. Failed: ${FAILED_ACCOUNTS[*]:-none}."
-send_email "${OVERALL_STATUS}"
-cleanup_and_shutdown
+# Blocks while the SSM hold timestamp is in the future, re-reading it every
+# minute so it can be extended or cleared remotely. A missing parameter, a
+# failed lookup or a non-numeric value all mean "no hold", so a broken hold
+# can never keep the instance running.
+wait_for_hold() {
+  local hold_until now
+  while :; do
+    hold_until="$(aws ssm get-parameter --name "${HOLD_PARAM_NAME}" --query Parameter.Value --output text --region "${REGION}" 2>/dev/null || echo 0)"
+    case "${hold_until}" in ''|*[!0-9]*) hold_until=0 ;; esac
+    now="$(date +%s)"
+    [ "${hold_until}" -gt "${now}" ] || return 0
+    log "Shutdown on hold for $(( (hold_until - now) / 60 )) more minute(s) via ${HOLD_PARAM_NAME} -- log in now."
+    sleep 60
+  done
+}
+
+# Best-effort: a broken email setup never changes the run's outcome.
+send_email() {
+  local status="$1"   # SUCCESS, FAILED or TIMED OUT
+  local detail="$2"
+  local subject="Mail backup ${status} - ${DATE}"
+  local body_text log_b64 response http_code http_body api_key
+  local payload_file="/tmp/mailbox-backup-${DATE}-email-payload.json"
+
+  api_key="$(aws ssm get-parameter --name "${RESEND_PARAM_NAME}" --with-decryption --query Parameter.Value --output text --region "${REGION}" 2>/dev/null || echo "")"
+  if [ -z "${api_key}" ]; then
+    log "WARNING: no Resend API key available, skipping notification email."
+    return 0
+  fi
+
+  # The text goes into hand-built JSON below, so drop characters that would
+  # break it.
+  body_text="$(printf '%s' "Mail backup finished with status: ${status}. ${detail} Full run log is attached." | tr -d '"\\\r\n')"
+  log_b64="$(base64 -w0 "${LOGFILE}" 2>/dev/null || echo "")"
+
+  # Write the JSON payload to a file rather than passing it as a curl
+  # argument -- a large base64'd log embedded directly in a -d "..." argument
+  # can otherwise hit "Argument list too long" (E2BIG).
+  printf '{"from":"%s","to":["%s"],"subject":"%s","text":"%s","attachments":[{"filename":"backup-log-%s.txt","content":"%s"}]}' \
+    "${EMAIL_FROM}" "${EMAIL_TO}" "${subject}" "${body_text}" "${DATE}" "${log_b64}" > "${payload_file}"
+
+  # -w appends the HTTP status code on its own trailing line so we can tell
+  # a genuinely accepted request (200) apart from one Resend rejected (401
+  # bad key, 422 unverified domain, etc.).
+  response="$(curl -s -w '\n%{http_code}' -X POST 'https://api.resend.com/emails' \
+    -H "Authorization: Bearer ${api_key}" \
+    -H 'Content-Type: application/json' \
+    --data "@${payload_file}" 2>&1)" || true
+
+  rm -f "${payload_file}"
+
+  http_code="${response##*$'\n'}"
+  http_body="${response%$'\n'*}"
+
+  if [ "${http_code}" = "200" ]; then
+    log "Notification email sent (${status})."
+  else
+    log "WARNING: notification email failed (HTTP ${http_code}): ${http_body}"
+  fi
+}
+
+# --- Run ---------------------------------------------------------------------
+: "${RUN_TIMEOUT_SECONDS:=10800}"
+log "Starting backup run (hard timeout ${RUN_TIMEOUT_SECONDS}s)."
+
+# Truncates the log, so each run's log stays scoped to that run. timeout
+# signals the whole process group, so mbsync/zip/gpg don't outlive backup.sh;
+# --kill-after follows up with SIGKILL if SIGTERM is ignored.
+timeout --kill-after=60 "${RUN_TIMEOUT_SECONDS}" "${BACKUP_SCRIPT}" 2>&1 | tee "${LOGFILE}"
+rc=${PIPESTATUS[0]}
+
+summary="$(grep -h 'Backup run complete' "${LOGFILE}" 2>/dev/null | tail -1 | cut -d' ' -f2-)"
+case "${rc}" in
+  0)
+    status="SUCCESS"
+    detail="${summary}"
+    ;;
+  124|137)
+    status="TIMED OUT"
+    detail="Killed after ${RUN_TIMEOUT_SECONDS} seconds."
+    ;;
+  *)
+    status="FAILED"
+    detail="${summary:-No completion summary in the log, so backup.sh stopped early (exit code ${rc}).}"
+    ;;
+esac
+log "Run finished: ${status} (exit code ${rc})."
+send_email "${status}" "${detail}"
+
+if [ "${SKIP_SHUTDOWN:-0}" = "1" ]; then
+  log "SKIP_SHUTDOWN=1 set -- leaving the instance and its temp files as-is for debugging."
+  exit "${rc}"
+fi
+
+wait_for_hold
+
+# Nothing plaintext stays on the EBS volume while the instance is stopped:
+# a failed, killed or timed-out run can leave a populated Maildir and the
+# plaintext zip behind (a successful upload already wipes its own Maildir).
+for account in "${ACCOUNTS[@]}"; do
+  IFS=':' read -r acct_name _ _ <<< "${account}"
+  rm -rf "/home/${BACKUP_USER}/mail/${acct_name}"
+  rm -f "/tmp/mailbox-backup-${acct_name}-${DATE}.zip" "/tmp/mailbox-backup-${acct_name}-${DATE}.zip.gpg" 2>/dev/null || true
+done
+rm -f "${LOGFILE}" "${MBSYNC_CONF}" "/tmp/mailbox-backup-${DATE}-email-payload.json" 2>/dev/null || true
+log "Shutting down instance."
+sudo shutdown -h now
 EOF
+sudo chown root:root /usr/local/bin/mailbackup-run
+sudo chmod 755 /usr/local/bin/mailbackup-run
 ```
 
 ### Keeping the instance up
@@ -576,7 +647,7 @@ aws ssm put-parameter --name /mailbackup/hold-until --type String --overwrite \
   --value $(( $(date +%s) + 7200 )) --region eu-central-1
 ```
 
-The run still happens, then the script waits instead of shutting down and
+The run still happens, then the wrapper waits instead of shutting down and
 logs "Shutdown on hold ..." every minute. Extend the hold by setting a later
 timestamp, or release it immediately (the instance shuts down within a
 minute) with `--value 0`. Once the timestamp passes the instance shuts down
@@ -585,8 +656,8 @@ on its own, so a forgotten hold can't leave it running.
 ### Adding another inbox
 
 Everything needed to add or remove an inbox lives in the `ACCOUNTS` array at
-the top of `backup.sh` — nothing else in this repo needs to change. To back
-up two inboxes on the same provider:
+`/etc/mailbackup/config.env` (`sudo nano /etc/mailbackup/config.env`) —
+nothing else needs to change. To back up two inboxes on the same provider:
 
 ```bash
 ACCOUNTS=(
@@ -601,7 +672,7 @@ Then store the second inbox's app password the same way as step 4:
 aws ssm put-parameter --name /mailbackup/work-app-password --value "work-inbox-app-password" --type SecureString --region eu-central-1
 ```
 
-No IAM change, no second `.mbsyncrc`, no second copy of `backup.sh` — the
+No IAM change, no second `.mbsyncrc`, no second copy of the scripts — the
 script generates its own mbsync config from this list at the start of every
 run, and processes each inbox one at a time, uploading it as its own
 separate S3 object (`mailbox-backup-<short-name>-<date>.zip.gpg`). If one
@@ -611,8 +682,8 @@ as failed in the summary email while the others still back up normally.
 Now finish the setup:
 
 ```bash
-sudo chmod +x /home/mailbackup/backup.sh
-sudo chown mailbackup:mailbackup /home/mailbackup/backup.sh
+sudo chmod 755 /home/mailbackup/backup.sh
+sudo chown root:root /home/mailbackup/backup.sh
 ```
 
 Create the systemd unit:
@@ -627,7 +698,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=mailbackup
-ExecStart=/home/mailbackup/backup.sh
+ExecStart=/usr/local/bin/mailbackup-run
 
 [Install]
 WantedBy=multi-user.target
@@ -656,11 +727,11 @@ Test it manually FIRST, with `SKIP_SHUTDOWN=1` so a failure doesn't power
 off the instance while you're still debugging it:
 
 ```bash
-sudo -u mailbackup SKIP_SHUTDOWN=1 /home/mailbackup/backup.sh
+sudo -u mailbackup env SKIP_SHUTDOWN=1 /usr/local/bin/mailbackup-run
 ```
 
 Repeat that (fixing whatever it complains about) until it completes with
-"Backup run complete." Only once it succeeds cleanly, enable the systemd
+"Backup run complete" and a SUCCESS email arrives. Only once it succeeds cleanly, enable the systemd
 service — this is what makes future boots (including the real weekly
 schedule) run it automatically:
 
@@ -673,7 +744,7 @@ Optional final check: run it once more WITHOUT `SKIP_SHUTDOWN` to confirm
 the real shutdown behavior works too, since the schedule will rely on it:
 
 ```bash
-sudo -u mailbackup /home/mailbackup/backup.sh
+sudo -u mailbackup /usr/local/bin/mailbackup-run
 ```
 
 Check your S3 bucket for the resulting `mailbox-backup-<short-name>-<date>.zip.gpg`
