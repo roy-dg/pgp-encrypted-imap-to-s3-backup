@@ -254,6 +254,11 @@ IMAP_PORT=993
 EMAIL_FROM="backups@yourdomain.com"       # must be on a domain verified in Resend
 EMAIL_TO="you@example.com"
 RESEND_PARAM_NAME="/mailbackup/resend-api-key"
+# Optional debug hold: while this SSM parameter holds a Unix timestamp in the
+# future, the instance stays up after the run instead of shutting down, and
+# shuts down by itself once the time passes. Set it from your own computer
+# (see "Keeping the instance up" below); absent or 0 means no hold.
+HOLD_PARAM_NAME="/mailbackup/hold-until"
 
 # One entry per inbox to back up, all on the IMAP_HOST above:
 #   "short-name:imap-username:ssm-password-parameter-name"
@@ -340,11 +345,28 @@ send_email() {
   fi
 }
 
+# Blocks while the SSM hold timestamp is in the future, re-reading it every
+# minute so it can be extended or cleared remotely. A missing parameter, a
+# failed lookup or a non-numeric value all mean "no hold", so a broken hold
+# can never keep the instance running.
+wait_for_hold() {
+  local hold_until now
+  while :; do
+    hold_until="$(aws ssm get-parameter --name "${HOLD_PARAM_NAME}" --query Parameter.Value --output text --region "${REGION}" 2>/dev/null || echo 0)"
+    case "${hold_until}" in ''|*[!0-9]*) hold_until=0 ;; esac
+    now="$(date +%s)"
+    [ "${hold_until}" -gt "${now}" ] || return 0
+    log "Shutdown on hold for $(( (hold_until - now) / 60 )) more minute(s) via ${HOLD_PARAM_NAME} -- log in now."
+    sleep 60
+  done
+}
+
 cleanup_and_shutdown() {
   if [ "${SKIP_SHUTDOWN:-0}" = "1" ]; then
     log "SKIP_SHUTDOWN=1 set -- leaving the instance and its temp files as-is for debugging."
     return 0
   fi
+  wait_for_hold
   # Temp zip/gpg files are only cleaned up here (not immediately after each
   # account's upload) so that SKIP_SYNC can still reuse them across debug
   # retries. Each account's plaintext Maildir, though, is always wiped
@@ -541,6 +563,24 @@ send_email "${OVERALL_STATUS}"
 cleanup_and_shutdown
 EOF
 ```
+
+### Keeping the instance up
+
+The instance shuts down the moment a run finishes or fails, which can be
+within seconds. To get time to log in, set a hold from your own computer
+*before* the instance boots (the hold is a Unix timestamp; here, 2 hours
+from now):
+
+```bash
+aws ssm put-parameter --name /mailbackup/hold-until --type String --overwrite \
+  --value $(( $(date +%s) + 7200 )) --region eu-central-1
+```
+
+The run still happens, then the script waits instead of shutting down and
+logs "Shutdown on hold ..." every minute. Extend the hold by setting a later
+timestamp, or release it immediately (the instance shuts down within a
+minute) with `--value 0`. Once the timestamp passes the instance shuts down
+on its own, so a forgotten hold can't leave it running.
 
 ### Adding another inbox
 
